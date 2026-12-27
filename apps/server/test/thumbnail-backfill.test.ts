@@ -1,4 +1,5 @@
-import { readFile, writeFile } from 'node:fs/promises';
+import { chmod, readdir, readFile, writeFile } from 'node:fs/promises';
+import { delimiter, join } from 'node:path';
 
 import { API_ROUTES } from '@home-gallery/shared-types';
 import type { FastifyInstance } from 'fastify';
@@ -7,11 +8,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app.js';
 import { startThumbnailBackfill } from '../src/media/thumbnail-backfill.js';
+import * as thumbnails from '../src/media/thumbnails.js';
 import {
   THUMBNAIL_MAX_EDGE,
   thumbnailFilename,
 } from '../src/media/thumbnails.js';
 import {
+  adminMutationHeaders,
+  createShortTestClip,
   createTemporaryDataDirectory,
   createTestAdminSession,
   createTestConfig,
@@ -34,6 +38,7 @@ describe('administration thumbnail backfill', () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await app.close();
     await removeTemporaryDataDirectory(dataDirectory);
   });
@@ -113,9 +118,10 @@ describe('administration thumbnail backfill', () => {
     });
   });
 
-  it('is not stopped by videos ahead of a photograph', async () => {
+  it('is not stopped by unconverted videos ahead of a photograph', async () => {
     for (let index = 0; index < 12; index += 1) {
-      await storeTestVideo(app);
+      const { record } = await storeTestVideo(app, { status: 'processing' });
+      app.mediaRepository.markFailed(record.id, 'internal');
     }
     const { record } = await storeTestImage(app);
 
@@ -125,6 +131,63 @@ describe('administration thumbnail backfill', () => {
       stopped: false,
     });
     await expect(readThumbnail(record.storedFilename)).resolves.toBeDefined();
+  });
+
+  it('rebuilds the missing preview of a converted video', async () => {
+    const { record } = await storeTestVideo(app);
+    await writeFile(
+      app.mediaStorage.resolveMediaPath(record.storedFilename),
+      await createShortTestClip(),
+    );
+
+    await expect(backfill().finished).resolves.toEqual({
+      created: 1,
+      failed: 0,
+      stopped: false,
+    });
+    expect(
+      await sharp(await readThumbnail(record.storedFilename)).metadata(),
+    ).toMatchObject({ format: 'webp', width: 320, height: 180 });
+    expect(await app.mediaStorage.pruneTemporaryFiles()).toBe(0);
+  });
+
+  it('kills ffmpeg when it is stopped while reading a video', async () => {
+    const { record } = await storeTestVideo(app);
+    const program = join(dataDirectory, 'ffmpeg');
+    await writeFile(
+      program,
+      `#!/bin/sh\necho $$ > '${dataDirectory}/pid'\nexec sleep 30\n`,
+    );
+    await chmod(program, 0o755);
+    vi.stubEnv('PATH', `${dataDirectory}${delimiter}${process.env['PATH']}`);
+
+    try {
+      const pass = backfill();
+      const pid = await vi.waitFor(
+        async () => {
+          const value = Number(
+            await readFile(join(dataDirectory, 'pid'), 'utf8'),
+          );
+          expect(value).toBeGreaterThan(0);
+          return value;
+        },
+        { timeout: 5_000 },
+      );
+      await pass.stop();
+
+      expect(() => process.kill(pid, 0)).toThrow('ESRCH');
+      await expect(pass.finished).resolves.toEqual({
+        created: 0,
+        failed: 0,
+        stopped: true,
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+
+    expect(
+      await app.mediaStorage.exists(thumbnailFilename(record.storedFilename)),
+    ).toBe(false);
   });
 
   it('keeps going when bad files are spread through a healthy library', async () => {
@@ -205,6 +268,61 @@ describe('administration thumbnail backfill', () => {
       ).resolves.toBe(false);
     }
     expect(await app.mediaStorage.pruneTemporaryFiles()).toBe(0);
+  });
+
+  it('leaves no thumbnail of a photo deleted while the server closes', async () => {
+    const { record } = await storeTestImage(app);
+    const gate = () => {
+      let open = (): void => undefined;
+      const opened = new Promise<void>((resolve) => {
+        open = resolve;
+      });
+      return { open, opened };
+    };
+    const encode = gate();
+    const variants = gate();
+    const encoder = vi
+      .spyOn(thumbnails, 'createThumbnail')
+      .mockImplementation(async (_source, output) => {
+        await encode.opened;
+        await writeFile(output, 'a late thumbnail');
+      });
+    // An encode in flight, and a deletion that has got past its thumbnail.
+    await app.close();
+    app = await createApp(createTestConfig(dataDirectory));
+    const storage = app.mediaStorage;
+    const remove = storage.remove;
+    vi.spyOn(storage, 'remove').mockImplementation(async (filename) => {
+      if (filename.includes('.display-')) await variants.opened;
+      return remove(filename);
+    });
+    await vi.waitFor(() => expect(encoder).toHaveBeenCalled());
+    const origin = await app.listen({ host: '127.0.0.1', port: 0 });
+    const session = await createTestAdminSession(app);
+    const deletion = fetch(`${origin}${API_ROUTES.mediaById(record.id)}`, {
+      method: 'DELETE',
+      // An idle connection would keep the server from closing.
+      headers: { ...adminMutationHeaders(session), connection: 'close' },
+    });
+    await vi.waitFor(() =>
+      expect(storage.remove).toHaveBeenCalledWith(
+        expect.stringContaining('.display-'),
+      ),
+    );
+
+    const closing = app.close();
+    try {
+      await vi.waitFor(() => expect(app.server.listening).toBe(false), 4_000);
+      encode.open();
+      await app.thumbnailBackfill.finished;
+    } finally {
+      encode.open();
+      variants.open();
+    }
+
+    expect((await deletion).status).toBe(204);
+    await closing;
+    expect(await readdir(storage.mediaDirectory)).toEqual([]);
   });
 
   it('resolves stop on its own deadline when a record will not finish', async () => {

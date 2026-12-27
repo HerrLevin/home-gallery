@@ -85,6 +85,13 @@ export class UnsupportedVideoCodecError extends Error {
   }
 }
 
+export class UnsupportedVideoFormatError extends Error {
+  constructor() {
+    super('The video format is not supported; use MP4 or QuickTime');
+    this.name = 'UnsupportedVideoFormatError';
+  }
+}
+
 export class VideoTooLongError extends Error {
   constructor() {
     super(`The video is longer than ${MAX_VIDEO_DURATION_MS / 60_000} minutes`);
@@ -293,14 +300,21 @@ const IMAGE_BRAND = /^(?:hei[cxms]|hev[cxms]|mi[fa][12f]|msf1|avi[fs])$/u;
 const VIDEO_BRAND =
   /^(?:qt {2}|iso[m2-9a-c]|mp4[12v]|avc1|M4V.|3g[2egprs].|MSNV|dash)$/u;
 
+/**
+ * What a QuickTime file starts with if it has no `ftyp` box, which the format
+ * came to know only later. No image format has any of these in that place.
+ */
+const QUICKTIME_ATOM = /^(?:moov|mdat|wide|free|skip|pnot)$/u;
+
 /** More brands than any real file lists, and still a single small read. */
 const MAX_FTYP_BYTES = 1_024;
 
 /**
  * Tells a video from an image by the brands in the leading `ftyp` box. The file
- * name and the declared type come from the client and prove nothing. Returns
- * `undefined` for a file that has no such box, which most images do not, and
- * for brands of neither kind.
+ * name and the declared type come from the client and prove nothing. Old
+ * QuickTime files have no such box and are known by the atom they start with.
+ * Returns `undefined` for any other file without one, which most images are,
+ * and for brands of neither kind.
  */
 export const identifyMediaBrand = async (
   path: string,
@@ -311,9 +325,12 @@ export const identifyMediaBrand = async (
     const header = Buffer.alloc(MAX_FTYP_BYTES);
     const { bytesRead } = await handle.read(header, 0, MAX_FTYP_BYTES, 0);
 
-    if (bytesRead < 16 || header.toString('latin1', 4, 8) !== 'ftyp') {
-      return undefined;
-    }
+    if (bytesRead < 16) return undefined;
+
+    const type = header.toString('latin1', 4, 8);
+
+    if (QUICKTIME_ATOM.test(type)) return 'video';
+    if (type !== 'ftyp') return undefined;
 
     const end = Math.min(header.readUInt32BE(0), bytesRead);
     // The major brand, then the compatible ones after a version number.
@@ -336,6 +353,36 @@ export const identifyMediaBrand = async (
     return (
       kinds[0] ??
       (['image', 'video'] as const).find((kind) => kinds.includes(kind))
+    );
+  } finally {
+    await handle.close();
+  }
+};
+
+/** What files of the other common video formats start with, by position. */
+const OTHER_VIDEO_SIGNATURES: readonly (readonly [number, string])[] = [
+  [0, '\x1a\x45\xdf\xa3'], // Matroska and WebM
+  [8, 'AVI '],
+  [0, 'FLV\x01'],
+  [0, '\x30\x26\xb2\x75\x8e\x66\xcf\x11'], // Windows Media
+  [0, '\0\0\x01\xba'], // MPEG program stream
+];
+
+/**
+ * Recognizes a video that is not an MP4 or QuickTime file, so that its sender
+ * can be told so instead of that it is a broken image.
+ */
+export const isOtherVideoFormat = async (path: string): Promise<boolean> => {
+  const handle = await open(path, 'r');
+
+  try {
+    const header = Buffer.alloc(16);
+    await handle.read(header, 0, 16, 0);
+
+    return OTHER_VIDEO_SIGNATURES.some(
+      ([offset, signature]) =>
+        header.toString('latin1', offset, offset + signature.length) ===
+        signature,
     );
   } finally {
     await handle.close();
