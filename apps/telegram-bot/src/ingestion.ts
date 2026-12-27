@@ -1,11 +1,18 @@
-import type { HomeGalleryClient } from '@home-gallery/api-client';
+import {
+  HomeGalleryApiError,
+  type HomeGalleryClient,
+} from '@home-gallery/api-client';
 import {
   SUPPORTED_UPLOAD_MIME_TYPES,
+  SUPPORTED_VIDEO_UPLOAD_MIME_TYPES,
+  type MediaRecord,
   type SupportedUploadMimeType,
+  type SupportedVideoUploadMimeType,
   type TelegramContributorRegistration,
   type TelegramContributorStatus,
 } from '@home-gallery/shared-types';
 
+import type { ConversionWatcher } from './conversion-watcher.js';
 import { safeErrorFields, type BotLogger } from './logger.js';
 
 export interface TelegramUser {
@@ -29,18 +36,24 @@ export interface TelegramDocument {
   fileSize?: number;
 }
 
+export interface TelegramVideo extends TelegramDocument {
+  durationSeconds: number;
+}
+
 export interface TelegramMediaMessage {
   chatId: number;
   messageId: number;
   from: TelegramUser;
   photo?: readonly TelegramPhoto[];
+  video?: TelegramVideo;
   document?: TelegramDocument;
 }
 
 export interface TelegramGateway {
   getFileLink(fileId: string): Promise<URL>;
   deleteMessage(chatId: number, messageId: number): Promise<void>;
-  reply(chatId: number, messageId: number, text: string): Promise<void>;
+  /** Resolves to the ID of the message it sent. */
+  reply(chatId: number, messageId: number, text: string): Promise<number>;
 }
 
 export interface TelegramIngestionOptions {
@@ -49,6 +62,9 @@ export interface TelegramIngestionOptions {
     'registerTelegramContributor' | 'uploadMedia'
   >;
   telegram: TelegramGateway;
+  conversionWatcher: Pick<ConversionWatcher, 'watch'>;
+  /** Aborted when the bot stops, which ends the videos still to be uploaded. */
+  stopSignal?: AbortSignal;
   fetch?: typeof globalThis.fetch;
   logger: BotLogger;
   requestTimeoutMs: number;
@@ -57,13 +73,25 @@ export interface TelegramIngestionOptions {
 }
 
 export type TelegramIngestionResult =
-  'pending' | 'rejected' | 'unsupported' | 'too-large' | 'uploaded' | 'failed';
+  | 'pending'
+  | 'rejected'
+  | 'unsupported'
+  | 'too-large'
+  | 'too-long'
+  | 'uploaded'
+  | 'processing'
+  | 'refused'
+  | 'interrupted'
+  | 'failed';
 
 /**
  * The largest file the Bot API server lets a bot download. It applies to every
  * bot that uses `api.telegram.org` and cannot be raised by configuration.
  */
 export const TELEGRAM_BOT_API_MAX_DOWNLOAD_BYTES = 20 << 20;
+
+/** The longest video the server accepts. */
+const MAX_VIDEO_DURATION_SECONDS = 10 * 60;
 
 export class TelegramDownloadLimitError extends Error {
   constructor(maxDownloadBytes: number) {
@@ -72,23 +100,32 @@ export class TelegramDownloadLimitError extends Error {
   }
 }
 
+type IngestedMimeType = SupportedUploadMimeType | SupportedVideoUploadMimeType;
+
 interface SelectedMedia {
   fileId: string;
   fileName: string;
-  mimeType: SupportedUploadMimeType;
+  mimeType: IngestedMimeType;
   fileSize?: number;
+  /** Absent for a document, for which Telegram reports no duration. */
+  durationSeconds?: number;
 }
 
-const MIME_TYPE_EXTENSIONS: Readonly<Record<SupportedUploadMimeType, string>> =
-  {
-    'image/jpeg': 'jpg',
-    'image/png': 'png',
-    'image/webp': 'webp',
-    'image/heic': 'heic',
-    'image/heif': 'heif',
-  };
+const MIME_TYPE_EXTENSIONS: Readonly<Record<IngestedMimeType, string>> = {
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'image/heic': 'heic',
+  'image/heif': 'heif',
+  'video/mp4': 'mp4',
+  'video/quicktime': 'mov',
+};
 
-const supportedMimeTypes = new Set<string>(SUPPORTED_UPLOAD_MIME_TYPES);
+const videoMimeTypes = new Set<string>(SUPPORTED_VIDEO_UPLOAD_MIME_TYPES);
+const supportedMimeTypes = new Set<string>([
+  ...SUPPORTED_UPLOAD_MIME_TYPES,
+  ...SUPPORTED_VIDEO_UPLOAD_MIME_TYPES,
+]);
 
 const normalizeFileName = (
   value: string | undefined,
@@ -117,11 +154,11 @@ const selectLargestPhoto = (
 
 const toSupportedMimeType = (
   value: string | undefined,
-): SupportedUploadMimeType | undefined => {
+): IngestedMimeType | undefined => {
   const normalized = value?.trim().toLowerCase();
 
   return normalized && supportedMimeTypes.has(normalized)
-    ? (normalized as SupportedUploadMimeType)
+    ? (normalized as IngestedMimeType)
     : undefined;
 };
 
@@ -136,6 +173,24 @@ const selectMedia = (
       fileName: `telegram-photo-${message.messageId}.jpg`,
       mimeType: 'image/jpeg',
       ...(photo.fileSize === undefined ? {} : { fileSize: photo.fileSize }),
+    };
+  }
+
+  if (message.video) {
+    const { video } = message;
+    // Telegram already calls this a video, so the server, which looks at the
+    // bytes anyway, is left to judge a type the bot does not know.
+    const mimeType = toSupportedMimeType(video.mimeType) ?? 'video/mp4';
+
+    return {
+      fileId: video.fileId,
+      fileName: normalizeFileName(
+        video.fileName,
+        `telegram-video-${message.messageId}.${MIME_TYPE_EXTENSIONS[mimeType]}`,
+      ),
+      mimeType,
+      durationSeconds: video.durationSeconds,
+      ...(video.fileSize === undefined ? {} : { fileSize: video.fileSize }),
     };
   }
 
@@ -216,12 +271,20 @@ export const withTimeout = async <Value>(
   operation: () => Promise<Value>,
   timeoutMs: number,
   operationName: string,
+  stopSignal?: AbortSignal,
 ): Promise<Value> => {
   let timeout: ReturnType<typeof setTimeout> | undefined;
+  let onStop: (() => void) | undefined;
+
+  stopSignal?.throwIfAborted();
 
   try {
     return await Promise.race([
       operation(),
+      new Promise<never>((_resolve, reject) => {
+        onStop = () => reject(stopSignal?.reason);
+        stopSignal?.addEventListener('abort', onStop, { once: true });
+      }),
       new Promise<never>((_resolve, reject) => {
         timeout = setTimeout(() => {
           reject(new Error(`${operationName} timed out after ${timeoutMs} ms`));
@@ -233,7 +296,22 @@ export const withTimeout = async <Value>(
     if (timeout) {
       clearTimeout(timeout);
     }
+
+    if (onStop) {
+      stopSignal?.removeEventListener('abort', onStop);
+    }
   }
+};
+
+/** Runs tasks one after another, whether or not the previous one succeeded. */
+const createSequentialQueue = () => {
+  let last: Promise<unknown> = Promise.resolve();
+
+  return <Value>(task: () => Promise<Value>): Promise<Value> => {
+    const result = last.then(task);
+    last = result.catch(() => undefined);
+    return result;
+  };
 };
 
 /**
@@ -291,17 +369,14 @@ const readDownloadedMedia = async (
   ) as ArrayBuffer;
 };
 
-const attemptReply = async (
+/** Waits a limited time for a reply, and logs one that does not get through. */
+const awaitReply = async (
   options: TelegramIngestionOptions,
   message: TelegramMediaMessage,
-  text: string,
+  reply: Promise<number>,
 ): Promise<void> => {
   try {
-    await withTimeout(
-      () => options.telegram.reply(message.chatId, message.messageId, text),
-      options.requestTimeoutMs,
-      'Telegram reply',
-    );
+    await withTimeout(() => reply, options.requestTimeoutMs, 'Telegram reply');
   } catch (error) {
     options.logger.warn(
       {
@@ -314,6 +389,35 @@ const attemptReply = async (
   }
 };
 
+const attemptReply = (
+  options: TelegramIngestionOptions,
+  message: TelegramMediaMessage,
+  text: string,
+): Promise<void> =>
+  awaitReply(
+    options,
+    message,
+    options.telegram.reply(message.chatId, message.messageId, text),
+  );
+
+/** What to answer when the server refuses a video because of the file itself. */
+const videoRefusalReply = (error: unknown): string | undefined => {
+  if (!(error instanceof HomeGalleryApiError)) {
+    return undefined;
+  }
+
+  if (error.status === 413) {
+    return 'This video is larger than the gallery accepts. Your original message was kept; send a shorter or smaller copy.';
+  }
+
+  // Without a body the message only names the status, which helps nobody.
+  if ((error.status === 415 || error.status === 422) && error.body) {
+    return `The gallery did not accept this video: ${error.message}. Your original message was kept.`;
+  }
+
+  return undefined;
+};
+
 export const createTelegramIngestionHandler = (
   options: TelegramIngestionOptions,
 ): ((message: TelegramMediaMessage) => Promise<TelegramIngestionResult>) => {
@@ -322,6 +426,9 @@ export const createTelegramIngestionHandler = (
     TELEGRAM_BOT_API_MAX_DOWNLOAD_BYTES,
     options.maxDownloadBytes,
   );
+  // Telegraf handles a whole batch of messages at the same time, and every
+  // transfer holds its file in memory. Videos are large, so they take turns.
+  const enqueueVideo = createSequentialQueue();
 
   return async (message) => {
     const logContext = {
@@ -369,7 +476,7 @@ export const createTelegramIngestionHandler = (
         options,
         message,
         status === 'pending'
-          ? 'Your access request is waiting for the gallery administrator. You can send photos once it is approved.'
+          ? 'Your access request is waiting for the gallery administrator. You can send photos and videos once it is approved.'
           : 'You are not authorized to upload media to this gallery.',
       );
       return status === 'pending' ? 'pending' : 'rejected';
@@ -382,7 +489,7 @@ export const createTelegramIngestionHandler = (
       await attemptReply(
         options,
         message,
-        'Send a JPEG, PNG, WebP, HEIC, or HEIF image to add it to the gallery.',
+        'Send a JPEG, PNG, WebP, HEIC, or HEIF image, or an MP4 or MOV video, to add it to the gallery.',
       );
       return 'unsupported';
     }
@@ -399,24 +506,53 @@ export const createTelegramIngestionHandler = (
       await attemptReply(
         options,
         message,
-        `This file is too large. The gallery accepts images from Telegram up to ${formatMegabytes(maxFileBytes)}.`,
+        `This file is too large. The gallery accepts images and videos from Telegram up to ${formatMegabytes(maxFileBytes)}.`,
       );
       return 'too-large';
     }
 
-    try {
+    if (
+      selectedMedia.durationSeconds !== undefined &&
+      selectedMedia.durationSeconds > MAX_VIDEO_DURATION_SECONDS
+    ) {
+      options.logger.info(
+        { ...logContext, durationSeconds: selectedMedia.durationSeconds },
+        'Rejected a Telegram video above the duration limit',
+      );
+      await attemptReply(
+        options,
+        message,
+        `This video is too long. The gallery accepts videos up to ${MAX_VIDEO_DURATION_SECONDS / 60} minutes.`,
+      );
+      return 'too-long';
+    }
+
+    const isVideo = videoMimeTypes.has(selectedMedia.mimeType);
+    // Telegraf confirms a batch only once all its handlers have finished, and
+    // Telegram delivers an unconfirmed one again after a restart. Videos that
+    // wait for their turn could take longer than a stopping bot is given.
+    const stopSignal = isVideo ? options.stopSignal : undefined;
+    let uploadStarted = false;
+    const transfer = async (): Promise<MediaRecord> => {
       const fileUrl = await withTimeout(
         () => options.telegram.getFileLink(selectedMedia.fileId),
         options.requestTimeoutMs,
         'Telegram file lookup',
+        stopSignal,
       );
       const response = await withTimeout(
-        () =>
-          fetchImplementation(fileUrl, {
-            signal: AbortSignal.timeout(options.requestTimeoutMs),
-          }),
+        () => {
+          const timeoutSignal = AbortSignal.timeout(options.requestTimeoutMs);
+
+          return fetchImplementation(fileUrl, {
+            signal: stopSignal
+              ? AbortSignal.any([timeoutSignal, stopSignal])
+              : timeoutSignal,
+          });
+        },
         options.requestTimeoutMs,
         'Telegram file download',
+        stopSignal,
       );
 
       if (!response.ok) {
@@ -429,10 +565,16 @@ export const createTelegramIngestionHandler = (
         () => readDownloadedMedia(response, options.maxDownloadBytes),
         options.requestTimeoutMs,
         'Telegram file read',
+        stopSignal,
       );
+      stopSignal?.throwIfAborted();
       const file = new Blob([bytes], { type: selectedMedia.mimeType });
 
-      await withTimeout(
+      // From here on the server may store the file whatever the bot does, so a
+      // stopping bot waits for the answer. Asking for the video again could
+      // otherwise put it in the gallery twice.
+      uploadStarted = true;
+      return withTimeout(
         () =>
           options.homeGalleryClient.uploadMedia({
             file,
@@ -444,6 +586,33 @@ export const createTelegramIngestionHandler = (
         options.requestTimeoutMs,
         'Home Gallery upload',
       );
+    };
+
+    try {
+      const record = await (isVideo ? enqueueVideo(transfer) : transfer());
+
+      // Only a stored and converted file replaces the message. Telegraf asks for
+      // more updates only once every handler of a batch has finished, so waiting
+      // for the conversion here would hold up every other contributor.
+      if (record.status !== 'ready') {
+        const processingReply = options.telegram.reply(
+          message.chatId,
+          message.messageId,
+          'Your video is being processed. Both messages disappear once it is in the gallery.',
+        );
+        await awaitReply(options, message, processingReply);
+        options.conversionWatcher.watch({
+          mediaId: record.id,
+          chatId: message.chatId,
+          messageId: message.messageId,
+          processingReply: processingReply.catch(() => undefined),
+        });
+        options.logger.info(
+          { ...logContext, mediaId: record.id },
+          'Uploaded a Telegram video that is being converted',
+        );
+        return 'processing';
+      }
 
       await withTimeout(
         () => options.telegram.deleteMessage(message.chatId, message.messageId),
@@ -454,6 +623,30 @@ export const createTelegramIngestionHandler = (
       options.logger.info(logContext, 'Uploaded Telegram media');
       return 'uploaded';
     } catch (error) {
+      if (stopSignal?.aborted && !uploadStarted) {
+        options.logger.info(
+          logContext,
+          'The bot stopped before it uploaded a Telegram video; the source message was retained',
+        );
+        await attemptReply(
+          options,
+          message,
+          'The bot was stopped before it could add this video to the gallery. Send it again in a few minutes.',
+        );
+        return 'interrupted';
+      }
+
+      const refusal = isVideo ? videoRefusalReply(error) : undefined;
+
+      if (refusal !== undefined) {
+        options.logger.info(
+          { ...logContext, ...safeErrorFields(error, options.secrets ?? []) },
+          'The gallery refused a Telegram video; the source message was retained',
+        );
+        await attemptReply(options, message, refusal);
+        return 'refused';
+      }
+
       options.logger.error(
         {
           ...logContext,
