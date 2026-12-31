@@ -270,6 +270,41 @@ describe('Gallery', () => {
     expect(renderedImages()).toHaveLength(1);
   });
 
+  it('labels the photo on screen when the setting changes on refresh', async () => {
+    vi.useFakeTimers();
+    const anonymous = createPlaylist([ids.first]);
+    const named: PlaylistResponse = {
+      ...anonymous,
+      items: anonymous.items.map((item) => ({ ...item, authorName: 'Ada' })),
+    };
+    const getPlaylist = vi
+      .fn()
+      .mockResolvedValueOnce(anonymous)
+      .mockResolvedValueOnce(named)
+      .mockResolvedValue(anonymous);
+
+    render(
+      <Gallery
+        apiBaseUrl="http://gallery.test"
+        client={{ getPlaylist }}
+        refreshIntervalMs={1_000}
+      />,
+    );
+    await flushPromises();
+    expect(currentImage()).toBeInTheDocument();
+    expect(screen.queryByText('Ada')).toBeNull();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(screen.getByText('Ada')).toHaveClass('gallery__author');
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(screen.queryByText('Ada')).toBeNull();
+  });
+
   it('uses a shuffled playback order without mutating the server order', async () => {
     vi.useFakeTimers();
     const playlist = createPlaylist([ids.first, ids.second, ids.third], {
