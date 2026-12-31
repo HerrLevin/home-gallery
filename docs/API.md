@@ -183,7 +183,7 @@ An unknown or malformed media identifier is reported as `not_found`.
 
 ### Playlist and content
 
-`GET /api/playlist` exposes only enabled media. It omits internal storage metadata, and it omits contributor metadata unless `settings.showAuthor` is on:
+`GET /api/playlist` exposes only enabled media. It omits internal storage metadata, and it omits contributor metadata unless the `showAuthor` setting is on:
 
 ```json
 {
@@ -200,13 +200,12 @@ An unknown or malformed media identifier is reported as `not_found`.
     "slideDurationMs": 8000,
     "fadeDurationMs": 1000,
     "playbackMode": "sequential",
-    "imageFit": "blur",
-    "showAuthor": false
+    "imageFit": "blur"
   }
 }
 ```
 
-While `settings.showAuthor` is `true`, an item whose media record has an `authorName` carries it as `authorName`, and the gallery shows it over the photo. Items are listed in playlist order. `settings.playbackMode` tells the client whether to play them in that order or to shuffle them, so the response itself stays deterministic. `width` and `height` describe the stored image after its EXIF orientation has been applied, which is what lets the client resolve `settings.imageFit` per photo.
+While the `showAuthor` setting is `true`, an item whose media record has an `authorName` carries it as `authorName`, and the gallery shows it over the photo. Administration uploads never carry one. The playlist's `settings` leave `showAuthor` out, because `authorName` already tells the gallery what to show and galleries opened before the setting existed reject unknown keys. Items are listed in playlist order. `settings.playbackMode` tells the client whether to play them in that order or to shuffle them, so the response itself stays deterministic. `width` and `height` describe the stored image after its EXIF orientation has been applied, which is what lets the client resolve `settings.imageFit` per photo.
 
 `GET /media/{id}` returns the normalized image bytes for an enabled item. Missing, disabled, or unavailable content uses the structured error response, and all three cases answer identically so an unauthenticated caller cannot tell them apart. Successful responses are immutable and carry an ETag, because stored bytes never change.
 

@@ -45,7 +45,10 @@ describe('GET /api/playlist', () => {
     const { playlist } = await readPlaylist();
 
     expect(playlist.items).toEqual([]);
-    expect(playlist.settings).toEqual(DEFAULT_GALLERY_SETTINGS);
+    expect(playlist.settings).not.toHaveProperty('showAuthor');
+    expect({ ...playlist.settings, showAuthor: false }).toEqual(
+      DEFAULT_GALLERY_SETTINGS,
+    );
   });
 
   it('exposes only enabled media, in playlist order', async () => {
@@ -95,16 +98,26 @@ describe('GET /api/playlist', () => {
   it('names the contributor only while showAuthor is on', async () => {
     const named = await storeTestMedia(app, { authorName: 'Ada Lovelace' });
     const anonymous = await storeTestMedia(app);
-    app.settingsRepository.update({ showAuthor: true });
+    const admin = await storeTestMedia(app, {
+      source: 'admin',
+      authorName: 'Administrator',
+    });
 
+    expect((await readPlaylist()).playlist.items[0]).not.toHaveProperty(
+      'authorName',
+    );
+
+    app.settingsRepository.update({ showAuthor: true });
     const { playlist } = await readPlaylist();
 
-    expect(playlist.settings.showAuthor).toBe(true);
+    expect(playlist.settings).not.toHaveProperty('showAuthor');
     expect(playlist.items.map((item) => [item.id, item.authorName])).toEqual([
       [named.record.id, 'Ada Lovelace'],
       [anonymous.record.id, undefined],
+      [admin.record.id, undefined],
     ]);
     expect(playlist.items[1]).not.toHaveProperty('authorName');
+    expect(playlist.items[2]).not.toHaveProperty('authorName');
   });
 
   it('reports the updated settings and is never cached', async () => {

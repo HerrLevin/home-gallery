@@ -85,7 +85,6 @@ const createPlaylist = (
     fadeDurationMs: 800,
     playbackMode: 'sequential',
     imageFit: 'contain',
-    showAuthor: false,
     ...overrides,
   },
 });
@@ -271,30 +270,38 @@ describe('Gallery', () => {
     expect(renderedImages()).toHaveLength(1);
   });
 
-  it('names the contributor only while the setting is on', async () => {
+  it('labels the photo on screen when the setting changes on refresh', async () => {
     vi.useFakeTimers();
-    const withAuthor = (showAuthor: boolean): PlaylistResponse => {
-      const playlist = createPlaylist([ids.first], { showAuthor });
-      return {
-        ...playlist,
-        items: playlist.items.map((item) => ({ ...item, authorName: 'Ada' })),
-      };
+    const anonymous = createPlaylist([ids.first]);
+    const named: PlaylistResponse = {
+      ...anonymous,
+      items: anonymous.items.map((item) => ({ ...item, authorName: 'Ada' })),
     };
-    const getPlaylist = vi.fn().mockResolvedValue(withAuthor(true));
+    const getPlaylist = vi
+      .fn()
+      .mockResolvedValueOnce(anonymous)
+      .mockResolvedValueOnce(named)
+      .mockResolvedValue(anonymous);
 
-    const { unmount } = render(
-      <Gallery apiBaseUrl="http://gallery.test" client={{ getPlaylist }} />,
-    );
-    await flushPromises();
-    expect(screen.getByText('Ada')).toHaveClass('gallery__author');
-    unmount();
-
-    getPlaylist.mockResolvedValue(withAuthor(false));
     render(
-      <Gallery apiBaseUrl="http://gallery.test" client={{ getPlaylist }} />,
+      <Gallery
+        apiBaseUrl="http://gallery.test"
+        client={{ getPlaylist }}
+        refreshIntervalMs={1_000}
+      />,
     );
     await flushPromises();
     expect(currentImage()).toBeInTheDocument();
+    expect(screen.queryByText('Ada')).toBeNull();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(screen.getByText('Ada')).toHaveClass('gallery__author');
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
     expect(screen.queryByText('Ada')).toBeNull();
   });
 

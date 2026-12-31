@@ -20,7 +20,7 @@ export type DisplayVariant = z.infer<typeof displayVariantSchema>;
 
 /**
  * Public media metadata intentionally excludes storage details. The author is
- * included only while `settings.showAuthor` is on.
+ * included only while the `showAuthor` setting is on.
  */
 export const playlistItemSchema = z.object({
   id: mediaIdSchema,
@@ -36,7 +36,8 @@ export type PlaylistItem = z.infer<typeof playlistItemSchema>;
 
 export const playlistResponseSchema = z.object({
   items: z.array(playlistItemSchema),
-  settings: gallerySettingsSchema,
+  // The gallery infers showAuthor from authorName; omitting it keeps older pages parsing.
+  settings: gallerySettingsSchema.omit({ showAuthor: true }),
 });
 
 export type PlaylistResponse = z.infer<typeof playlistResponseSchema>;

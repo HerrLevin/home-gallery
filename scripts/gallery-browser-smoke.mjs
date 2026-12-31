@@ -60,7 +60,6 @@ try {
         fadeDurationMs: 300,
         playbackMode: 'sequential',
         imageFit: 'contain',
-        showAuthor: false,
       },
     };
     const photos = await Promise.all(

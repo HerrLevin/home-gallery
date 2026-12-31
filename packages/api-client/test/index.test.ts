@@ -74,7 +74,6 @@ describe('createHomeGalleryClient', () => {
           fadeDurationMs: 1_000,
           playbackMode: 'sequential',
           imageFit: 'blur',
-          showAuthor: false,
         },
       });
     };
@@ -516,7 +515,6 @@ describe('playlist display variants compatibility', () => {
               fadeDurationMs: 1000,
               playbackMode: 'sequential',
               imageFit: 'contain',
-              showAuthor: false,
             },
           }),
       });

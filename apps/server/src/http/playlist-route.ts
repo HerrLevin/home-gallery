@@ -16,7 +16,8 @@ import { NO_STORE_CACHE_CONTROL } from './cache.js';
  */
 export const registerPlaylistRoute = (app: FastifyInstance): void => {
   app.get(API_ROUTES.playlist, async (request, reply) => {
-    const settings = app.settingsRepository.read();
+    // Galleries opened before showAuthor existed reject unknown settings keys.
+    const { showAuthor, ...settings } = app.settingsRepository.read();
     const items = [];
     for (const record of app.mediaRepository.listEnabled()) {
       const variants = await availableDisplayVariants(record, app.mediaStorage);
@@ -24,7 +25,10 @@ export const registerPlaylistRoute = (app: FastifyInstance): void => {
       if (app.mediaRepository.findById(record.id)?.enabled !== true) continue;
       items.push({
         ...toPlaylistItem(record),
-        ...(settings.showAuthor && record.authorName !== undefined
+        // Administration uploads are labeled "Administrator", which names nobody.
+        ...(showAuthor &&
+        record.source !== 'admin' &&
+        record.authorName !== undefined
           ? { authorName: record.authorName }
           : {}),
         ...(variants.length > 0 ? { variants } : {}),

@@ -776,8 +776,10 @@ export const Gallery = ({
                   : 'prepared'
             }
             layout={layoutFor(slide.item)}
+            // The prepared item predates later refreshes; read the name from the current playlist.
             author={
-              playlist.settings.showAuthor ? slide.item.authorName : undefined
+              playlist.items.find((item) => item.id === slide.item.id)
+                ?.authorName
             }
           />
         ))}
