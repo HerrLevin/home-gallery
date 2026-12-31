@@ -32,10 +32,10 @@ body {
 }
 
 .gallery {
-  position: relative;
-  width: 100vw;
-  height: 100vh;
-  height: 100dvh;
+  /* Pinned to the screen edges: in an iOS Home Screen web app with a
+     black-translucent status bar, 100vh/100dvh fall short and leave a bottom gap. */
+  position: fixed;
+  inset: 0;
   overflow: hidden;
   isolation: isolate;
   background: #080808;
