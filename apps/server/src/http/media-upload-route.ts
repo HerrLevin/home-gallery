@@ -19,12 +19,26 @@ import {
   UnsupportedImageFormatError,
 } from '../media/image-normalizer.js';
 import { createThumbnail, thumbnailFilename } from '../media/thumbnails.js';
+import {
+  identifyMediaBrand,
+  InvalidVideoError,
+  isOtherVideoFormat,
+  MissingVideoStreamError,
+  probeVideo,
+  UnsupportedVideoCodecError,
+  UnsupportedVideoFormatError,
+  VideoFrameTooLargeError,
+  VideoProbeTimeoutError,
+  VideoTooLongError,
+} from '../media/video-converter.js';
+import { videoSourceFilename } from '../media/video-worker.js';
 import type { TemporaryMediaFile } from '../storage/media-storage.js';
 import { ApiError } from './errors.js';
 import {
   createRequestRateLimitHook,
   FixedWindowRateLimiter,
 } from './rate-limit.js';
+import { effectiveMaxUploadBytes } from './upload-limit.js';
 
 const FILE_FIELD_NAME = 'file';
 
@@ -43,6 +57,7 @@ const validationError = (
 const saveFilePart = async (
   app: FastifyInstance,
   part: MultipartFile,
+  maxBytes: number,
 ): Promise<TemporaryMediaFile> => {
   const temporary = await app.mediaStorage.createTemporaryFile();
 
@@ -55,7 +70,7 @@ const saveFilePart = async (
     if (part.file.truncated) {
       throw new ApiError(
         'payload_too_large',
-        `The uploaded file exceeds the ${app.config.maxUploadBytes} byte limit`,
+        `The uploaded file exceeds the ${maxBytes} byte limit`,
       );
     }
 
@@ -71,10 +86,13 @@ const parseUpload = async (
   request: FastifyRequest,
 ): Promise<ParsedUpload> => {
   const fields: Record<string, unknown> = {};
+  const maxBytes = effectiveMaxUploadBytes(app);
   let uploadedFile: TemporaryMediaFile | undefined;
 
   try {
-    for await (const part of request.parts()) {
+    for await (const part of request.parts({
+      limits: { fileSize: maxBytes },
+    })) {
       if (part.type === 'file') {
         if (part.fieldname !== FILE_FIELD_NAME || uploadedFile !== undefined) {
           part.file.resume();
@@ -85,7 +103,7 @@ const parseUpload = async (
           );
         }
 
-        uploadedFile = await saveFilePart(app, part);
+        uploadedFile = await saveFilePart(app, part, maxBytes);
         continue;
       }
 
@@ -162,18 +180,85 @@ const requireApprovedContributor = (
   }
 };
 
-const toImageApiError = (error: unknown): ApiError => {
-  if (error instanceof UnsupportedImageFormatError) {
-    return new ApiError('unsupported_media_type', error.message);
+/** Errors whose message tells the sender why the file was refused. */
+const UNSUPPORTED_ERRORS = [
+  UnsupportedImageFormatError,
+  UnsupportedVideoFormatError,
+  UnsupportedVideoCodecError,
+  MissingVideoStreamError,
+];
+const INVALID_ERRORS = [
+  InvalidImageError,
+  InvalidVideoError,
+  VideoTooLongError,
+  VideoFrameTooLargeError,
+  VideoProbeTimeoutError,
+];
+
+const toUploadApiError = (error: unknown): unknown => {
+  if (UNSUPPORTED_ERRORS.some((type) => error instanceof type)) {
+    return new ApiError('unsupported_media_type', (error as Error).message);
   }
 
-  if (error instanceof InvalidImageError) {
-    return new ApiError('validation_failed', error.message, [
-      { path: FILE_FIELD_NAME, message: error.message },
+  if (INVALID_ERRORS.some((type) => error instanceof type)) {
+    const { message } = error as Error;
+    return new ApiError('validation_failed', message, [
+      { path: FILE_FIELD_NAME, message },
     ]);
   }
 
-  throw error;
+  // Anything else is a fault of the server rather than of the file.
+  return error;
+};
+
+/** The part of a new record that comes from the request. */
+const toAttribution = ({
+  originalFilename,
+  source,
+  sourceId,
+  authorName,
+}: MediaUploadMetadata) => ({
+  originalFilename,
+  source,
+  ...(sourceId === undefined ? {} : { sourceId }),
+  ...(authorName === undefined ? {} : { authorName }),
+});
+
+/**
+ * Stores a video as it was uploaded and leaves the conversion to the worker.
+ * The original goes next to the finished media, because startup empties the
+ * temporary directory and the conversion has to survive a restart.
+ */
+const storeVideo = async (
+  app: FastifyInstance,
+  uploadedFile: TemporaryMediaFile,
+  metadata: MediaUploadMetadata,
+): Promise<MediaRecord> => {
+  const { width, height, durationMs } = await probeVideo(uploadedFile.path);
+  const id = randomUUID();
+  const sourceFilename = videoSourceFilename(id);
+  let record: MediaRecord;
+
+  try {
+    await uploadedFile.commit(sourceFilename);
+    record = app.mediaRepository.create({
+      ...toAttribution(metadata),
+      id,
+      storedFilename: `${id}.mp4`,
+      mediaType: 'video',
+      mimeType: 'video/mp4',
+      status: 'processing',
+      width,
+      height,
+      durationMs,
+    });
+  } catch (error) {
+    await app.mediaStorage.remove(sourceFilename);
+    throw error;
+  }
+
+  app.videoWorker.enqueue(record);
+  return record;
 };
 
 export const registerMediaUploadRoute = (app: FastifyInstance): void => {
@@ -208,6 +293,19 @@ export const registerMediaUploadRoute = (app: FastifyInstance): void => {
         const parsed = await parseUpload(app, request);
         uploadedFile = parsed.uploadedFile;
         requireApprovedContributor(app, parsed.metadata);
+
+        if ((await identifyMediaBrand(uploadedFile.path)) === 'video') {
+          let video: MediaRecord;
+
+          try {
+            video = await storeVideo(app, uploadedFile, parsed.metadata);
+          } catch (error) {
+            throw toUploadApiError(error);
+          }
+
+          return await reply.status(202).send(video);
+        }
+
         normalizedFile = await app.mediaStorage.createTemporaryFile();
 
         let dimensions;
@@ -218,7 +316,12 @@ export const registerMediaUploadRoute = (app: FastifyInstance): void => {
             normalizedFile.path,
           );
         } catch (error) {
-          throw toImageApiError(error);
+          throw toUploadApiError(
+            error instanceof InvalidImageError &&
+              (await isOtherVideoFormat(uploadedFile.path))
+              ? new UnsupportedVideoFormatError()
+              : error,
+          );
         }
 
         const id = randomUUID();
@@ -259,18 +362,12 @@ export const registerMediaUploadRoute = (app: FastifyInstance): void => {
 
         try {
           record = app.mediaRepository.create({
+            ...toAttribution(parsed.metadata),
             id,
             storedFilename,
-            originalFilename: parsed.metadata.originalFilename,
             mediaType: 'image',
             mimeType: 'image/webp',
-            source: parsed.metadata.source,
-            ...(parsed.metadata.sourceId === undefined
-              ? {}
-              : { sourceId: parsed.metadata.sourceId }),
-            ...(parsed.metadata.authorName === undefined
-              ? {}
-              : { authorName: parsed.metadata.authorName }),
+            status: 'ready',
             width: dimensions.width,
             height: dimensions.height,
           });
