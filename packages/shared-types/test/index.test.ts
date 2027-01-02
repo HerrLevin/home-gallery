@@ -4,6 +4,7 @@ import {
   API_ERROR_STATUS,
   API_ROUTES,
   DEFAULT_GALLERY_SETTINGS,
+  DEFAULT_VIDEO_PLAYBACK,
   adminAuthStatusSchema,
   adminSessionSchema,
   apiErrorBodySchema,
@@ -15,7 +16,9 @@ import {
   mediaUpdateInputSchema,
   mediaUploadMetadataSchema,
   playlistResponseSchema,
+  SUPPORTED_UPLOAD_MIME_TYPES,
   supportedUploadMimeTypeSchema,
+  supportedVideoUploadMimeTypeSchema,
   telegramContributorListResponseSchema,
   telegramContributorRegistrationSchema,
   telegramContributorSchema,
@@ -30,6 +33,7 @@ const mediaRecord = {
   originalFilename: 'summer.jpg',
   mediaType: 'image',
   mimeType: 'image/webp',
+  status: 'ready',
   uploadedAt: '2026-07-31T10:15:30.000Z',
   source: 'telegram',
   sourceId: '123456',
@@ -72,6 +76,56 @@ describe('media contracts', () => {
     );
   });
 
+  it('keeps video out of the list the bot accepts and deletes by', () => {
+    expect(
+      SUPPORTED_UPLOAD_MIME_TYPES.filter((type) => !type.startsWith('image/')),
+    ).toEqual([]);
+    for (const type of ['video/mp4', 'video/quicktime']) {
+      expect(supportedVideoUploadMimeTypeSchema.parse(type)).toBe(type);
+    }
+  });
+
+  it('parses a video in every state', () => {
+    const video = {
+      ...mediaRecord,
+      storedFilename: '70f16fba-e1c2-40c6-a8c8-9f1acbe4155d.mp4',
+      mediaType: 'video',
+      mimeType: 'video/mp4',
+    };
+
+    for (const state of [
+      { status: 'processing' },
+      { status: 'ready', durationMs: 14_200 },
+      { status: 'failed', failureCode: 'unreadable' },
+    ]) {
+      const value = { ...video, ...state };
+      expect(mediaRecordSchema.parse(value)).toEqual(value);
+    }
+  });
+
+  it('reads a photo from a server that predates the status', () => {
+    const { status, ...legacyRecord } = mediaRecord;
+
+    expect(mediaRecordSchema.parse(legacyRecord)).toEqual({
+      ...legacyRecord,
+      status,
+    });
+  });
+
+  it('rejects a state that contradicts the rest of the record', () => {
+    for (const contradiction of [
+      { status: 'processing' },
+      { failureCode: 'timeout' },
+      { durationMs: 1_000 },
+      { mediaType: 'audio' },
+    ]) {
+      expect(
+        mediaRecordSchema.safeParse({ ...mediaRecord, ...contradiction })
+          .success,
+      ).toBe(false);
+    }
+  });
+
   it('requires a non-empty media mutation', () => {
     expect(mediaUpdateInputSchema.safeParse({}).success).toBe(false);
     expect(mediaUpdateInputSchema.parse({ enabled: false })).toEqual({
@@ -96,6 +150,25 @@ describe('playlist and settings contracts', () => {
     });
   });
 
+  it('derives a playlist item for a video', () => {
+    expect(
+      toPlaylistItem({
+        ...mediaRecord,
+        mediaType: 'video',
+        mimeType: 'video/mp4',
+        durationMs: 14_200,
+      }),
+    ).toEqual({
+      id: mediaRecord.id,
+      contentUrl: `/media/${mediaRecord.id}`,
+      posterUrl: `/media/${mediaRecord.id}/poster`,
+      mimeType: 'video/mp4',
+      width: 1920,
+      height: 1080,
+      durationMs: 14_200,
+    });
+  });
+
   it('parses a playlist and its timing settings', () => {
     const item = toPlaylistItem(mediaRecord);
     const value = {
@@ -104,6 +177,9 @@ describe('playlist and settings contracts', () => {
     };
 
     expect(playlistResponseSchema.parse(value)).toEqual(value);
+
+    const withVideo = { ...value, video: DEFAULT_VIDEO_PLAYBACK };
+    expect(playlistResponseSchema.parse(withVideo)).toEqual(withVideo);
   });
 
   it('enforces settings limits and non-empty updates', () => {
@@ -117,6 +193,9 @@ describe('playlist and settings contracts', () => {
       }).success,
     ).toBe(false);
     expect(gallerySettingsUpdateInputSchema.safeParse({}).success).toBe(false);
+    expect(
+      gallerySettingsUpdateInputSchema.parse({ maxUploadBytes: null }),
+    ).toEqual({ maxUploadBytes: null });
   });
 });
 

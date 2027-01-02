@@ -45,8 +45,45 @@ export const DEFAULT_GALLERY_SETTINGS: GallerySettings = {
   imageFit: 'blur',
 };
 
+/** `client_max_body_size` in `docker/web.conf` has to stay above the maximum. */
+export const MIN_UPLOAD_LIMIT_BYTES = 1024 * 1024;
+export const MAX_UPLOAD_LIMIT_BYTES = 1024 * 1024 * 1024;
+
+/** Everything an administrator can change. */
+export const storedSettingsSchema = gallerySettingsSchema.extend({
+  videoSound: z.boolean(),
+  maxVideoDurationMs: z.int().min(5_000).max(600_000),
+  /** `null` leaves the limit to the server's environment. */
+  maxUploadBytes: z
+    .int()
+    .min(MIN_UPLOAD_LIMIT_BYTES)
+    .max(MAX_UPLOAD_LIMIT_BYTES)
+    .nullable(),
+});
+
+export type StoredSettings = z.infer<typeof storedSettingsSchema>;
+
+/** What a new installation has stored. */
+export const DEFAULT_ADMIN_SETTINGS: StoredSettings = {
+  ...DEFAULT_GALLERY_SETTINGS,
+  videoSound: false,
+  maxVideoDurationMs: 60_000,
+  maxUploadBytes: null,
+};
+
+/** The response of `/api/settings`. */
+export const adminSettingsSchema = storedSettingsSchema.extend({
+  /**
+   * The limit now in force. It has no lower bound of its own, because the
+   * environment may set less than an administrator can.
+   */
+  effectiveMaxUploadBytes: z.int().positive(),
+});
+
+export type AdminSettings = z.infer<typeof adminSettingsSchema>;
+
 /** `PATCH /api/settings` accepts any non-empty subset of the settings. */
-export const gallerySettingsUpdateInputSchema = gallerySettingsSchema
+export const gallerySettingsUpdateInputSchema = storedSettingsSchema
   .partial()
   .refine(
     (update) => Object.values(update).some((value) => value !== undefined),

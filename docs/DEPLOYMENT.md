@@ -28,7 +28,7 @@ Replace every placeholder in `.env`:
 
 - generate a `HOME_GALLERY_INGESTION_TOKEN` value with `openssl rand -hex 32`;
 - set the token returned by BotFather as `HOME_GALLERY_TELEGRAM_BOT_TOKEN`;
-- keep `HOME_GALLERY_TELEGRAM_MAX_DOWNLOAD_BYTES` at or below `HOME_GALLERY_MAX_UPLOAD_BYTES` so the bot rejects oversized responses before buffering them for upload;
+- keep `HOME_GALLERY_TELEGRAM_MAX_DOWNLOAD_BYTES` at or below the [upload size limit](#upload-size-limit) so the bot rejects oversized responses before buffering them for upload;
 - keep the default host ports or choose unused alternatives;
 - use an absolute `HOME_GALLERY_BACKUP_DIR` on production hosts.
 
@@ -58,8 +58,19 @@ docker compose --env-file .env up -d --build --wait
 3. Ask each contributor to write to the bot once. The first message creates a pending access request and is answered with a note that the request is waiting.
 4. Open the administration application, review the request under **Contributors**, and approve or reject it. No deployment change or restart is involved.
 5. Send a test image from the approved account. Confirm that it appears in the administration application and that Telegram deletes the source message only after storage succeeds.
+6. Send a short test video. The bot replies that it is being processed. Confirm that the video and that reply both disappear from the chat once the administration application shows the video as converted.
 
 Media from a contributor who is pending or rejected is never looked up or downloaded, and the server refuses it even if a client asks. A failed upload stays in the chat and receives a failure reply. Rejecting an approved contributor takes effect on their next message; media they already contributed stays in the library until it is deleted.
+
+### Videos from Telegram
+
+The bot accepts video messages and MP4 or QuickTime documents. It asks the server every 5 seconds how a conversion is going, and keeps asking while the server is unavailable. The video message is deleted only when the video is ready, so a failed conversion never costs the contributor the original. When Telegram does not accept the result, the bot tries up to four more times within about 13 minutes, or later if Telegram asks for that. If it still cannot delete the message of a converted video, for example because it lacks that right in a group, it tells the contributor that the video is in the gallery. If an administrator deletes a video before the bot has seen its result, the message stays in the chat and only the processing reply is removed.
+
+The bot transfers one video at a time to limit its memory use, so a large album arrives gradually. When it is stopped in the meantime, it finishes the upload under way and asks the contributor to send the remaining videos again. This usually takes seconds; Compose, `backup.sh`, and `restore.sh` allow up to 150.
+
+If the bot crashes, or is killed before it has finished stopping, Telegram delivers the messages it was working on again. The gallery may then show some of them twice; delete the extra copies in the administration application.
+
+The bot remembers the conversions it follows only while it runs. If it restarts in the meantime, the server still finishes the video and it still reaches the gallery, but its Telegram message and the processing reply stay in the chat, and a failed conversion is not reported there. `backup.sh` stops the bot, so a backup during a conversion has the same effect, and so does an upgrade. Look the video up in the administration application, then delete the leftover messages by hand. Do not send a converted video again, or the gallery shows it twice.
 
 ## LAN access and first-run verification
 
@@ -80,6 +91,28 @@ docker compose --project-name OTHER_PROJECT ps
 ```
 
 The other project's output must remain unchanged, and Home Gallery must bind only its own configured ports.
+
+## Upload size limit
+
+One limit applies to every photo and video, whether it comes from the administration application, Telegram, or another client. `HOME_GALLERY_MAX_UPLOAD_BYTES` sets the default, 25 MiB unless you change it. Many phone videos are larger, so raise the limit before you upload them: open **Uploads** in the administration application and save a value from 1 to 1024 MiB. It overrides the environment variable, applies to the next upload, and needs no restart. **Use server default** removes it again.
+
+- **Access:** anyone who can open the administration application can change the limit, so set an administration password. A saved limit stays in force after the password changes; check it if somebody else had access.
+- **Telegram bot:** the bot does not read the saved limit. When you lower it below `HOME_GALLERY_TELEGRAM_MAX_DOWNLOAD_BYTES`, lower that variable too, or the bot downloads files that the server then refuses.
+- **Rollback:** a release from before this setting ignores the saved limit and uses only `HOME_GALLERY_MAX_UPLOAD_BYTES`. Set the variable to the limit you want before you roll back. The saved limit applies again after the next upgrade.
+
+Telegram bots cannot download files above 20 MB, whatever the limit is. The bundled web proxy accepts requests up to 1025 MiB, which leaves room for a file of the largest size and the form fields sent with it. If you put another reverse proxy in front of it, that proxy must accept requests slightly larger than your limit.
+
+## Video on a kiosk display
+
+The display browser must support 1080p H.264 playback in MP4 and AAC for clips with sound. Reload existing displays once to load the video-capable gallery. In **Playback**, videos start muted and play for up to 60 seconds by default. Change **Longest video playback** to any value from 5 to 600 seconds.
+
+To hear audio, enable **Play video sound** and allow autoplay with sound for the gallery origin on the display. For managed Chrome kiosks, add the gallery origin to [AutoplayAllowlist](https://chromeenterprise.google/policies/#AutoplayAllowlist). On a dedicated Linux kiosk you can also close Chrome and launch it with the [autoplay flag](https://developer.chrome.com/blog/autoplay/), replacing `HOST` with the server address.
+
+```bash
+google-chrome --kiosk --autoplay-policy=no-user-gesture-required http://HOST:3010
+```
+
+The flag applies to every site in that browser instance. Reserve it for the kiosk. If the browser blocks audible playback, the gallery retries muted. If that also fails, it skips the clip.
 
 ## Supported public TLS profile
 
@@ -172,7 +205,7 @@ Startup fails early when required secrets, Telegram IDs, ports, upload and downl
 - Treat the default HTTP endpoints as trusted-LAN services. Enable the supported TLS profile or use an authenticated private network before crossing an untrusted network; the one-time browser password exchange and ingestion bearer requests are otherwise sent in cleartext over HTTP.
 - The empty CORS allowlist is the production default because gallery and administration traffic is same-origin through nginx. Use explicit same-site origins for split-origin development; explicit origins enable credentialed CORS for the administration cookie. `*` cannot support credentialed sessions and should not be used for an exposed deployment.
 - Browser administration uses a bounded, short-lived, opaque HttpOnly session cookie. SameSite strictness and the required custom header protect cookie-authenticated mutations against CSRF. The TLS profile marks the cookie `Secure`, and authorization and cookie headers are redacted from API logs.
-- The administration password is stored only as a salted scrypt hash, is never logged, and is never returned by the API. A rejected password consumes the same bounded authentication limit as any other failed credential. The API rejects missing or invalid credentials before reading upload bodies. It validates multipart counts and sizes, verifies image bytes, limits decoded pixels, applies EXIF orientation, and stores only normalized WebP files with server-generated names.
+- The administration password is stored only as a salted scrypt hash, is never logged, and is never returned by the API. A rejected password consumes the same bounded authentication limit as any other failed credential. The API rejects missing or invalid credentials before reading upload bodies. It validates multipart counts and sizes, verifies image bytes, limits decoded pixels, applies EXIF orientation, and serves only normalized WebP and converted MP4 files with server-generated names.
 - Telegram authorization occurs before file lookup or download. Both declared and streamed download sizes are bounded, and secrets are redacted from bot and API error logs.
 - Containers run without added Linux capabilities, with read-only root filesystems and `no-new-privileges`. The web applications send a restrictive Content Security Policy and other defensive browser headers.
 - Keep `.env` at mode `600`, rotate the BotFather and ingestion credentials and the administration password after suspected disclosure, and never paste them into issue, pull request, or diagnostic output.
@@ -184,7 +217,8 @@ The complete authorization, input, dependency, recovery, and MVP review is recor
 The `home-gallery-data` Compose volume contains all state:
 
 - `home-gallery.db` plus SQLite WAL files;
-- normalized WebP media, administration thumbnails, and display variants;
+- normalized WebP photos, converted MP4 videos, preview thumbnails, and display variants;
+- the original of each video that still waits for its conversion, as `<id>.source`;
 - temporary upload files while a request is in progress.
 
 The server container runs as UID/GID `1000`, has a read-only root filesystem, and can write only its data volume and temporary filesystem. The bot also runs as a non-root user. Web containers use unprivileged nginx on port `8080` inside the network.
@@ -239,7 +273,7 @@ After every restore test:
 4. upload and delete a disposable image;
 5. retain the pre-restore safety archive until the result is accepted.
 
-The repository automates this sequence with `npm run test:compose`: it starts an isolated test project, uploads an image, restarts the stack, backs it up, deletes it, restores it, and verifies metadata and bytes. The test project and volume are removed on completion.
+The repository automates this sequence with `npm run test:compose`: it starts an isolated test project, uploads an image, restarts the stack, backs it up, deletes it, restores it, and verifies metadata and bytes. It also converts two generated videos, and reads one of them through both web proxies with a client that pauses. The test project and volume are removed on completion.
 
 The smoke test also verifies passwordless session creation, setting an administration password, the refusal of a missing or wrong one, cookie-authenticated reads, CSRF enforcement, logout, restart invalidation, ingestion and administration scope separation, visibility through both web proxies, an unauthenticated rejection, and a clean server exit after `SIGTERM`. Set `HOME_GALLERY_SMOKE_REPORT_RESOURCES=1` to include an idle CPU and memory snapshot in its output.
 
@@ -267,6 +301,16 @@ bash deploy.sh
 ```
 
 Always take a backup before upgrading. A future release may include a database migration that older application code cannot read. In that case, restore the backup made immediately before the upgrade as well as pinning the older image tag.
+
+### Upgrading to the release that stores videos
+
+- **Displays:** this release stores, converts, and serves videos, but its gallery does not play them yet; that comes with [issue #130](https://github.com/mateuszsikora/home-gallery/issues/130). Reload each display once after upgrading to a release that includes it. Until then, a gallery page keeps showing photos, including new ones, but no videos.
+- **Rollback:** an older image cannot read video records. Before you pin an older tag, delete every video in the administration application, or restore the backup made before the upgrade.
+- **Restarts and backups:** a conversion that is interrupted by a restart, an upgrade, or `backup.sh` starts over afterwards, as often as needed. Only a server that dies three times while converting the same video, for example because it runs out of memory, gives that video up.
+
+A video whose preview file is missing gets a new one at the next start, like a photograph does. To have all previews made again, stop the server and remove `*.thumb.webp`.
+
+### Background work after an upgrade
 
 The first start after upgrading past the release that introduced administration previews generates a preview derivative for every photograph already stored. The pass runs in the background, one photograph at a time, so the server answers requests throughout it and logs `Administration thumbnail backfill finished` when it is done. Until a photograph has its derivative, its administration card loads the full image as before. An interrupted pass resumes on the next start. Ten failures in a row — a full volume, an unwritable media directory — abandon the pass with `Giving up on administration thumbnails after repeated failures` rather than logging one line per photograph; fix the storage and restart.
 
@@ -304,7 +348,9 @@ CI does not deliver those images to a host. Deployment is a separate, operator-d
 
 ## Capacity and routine operations
 
-Each photo occupies two files: the normalized WebP image the gallery plays, and a preview derivative of at most 480 pixels on its longest edge that the administration panel lists. Normalized images are often smaller than camera originals, but capacity depends heavily on resolution and content; the derivative adds roughly 20–60 KB per photo, which is a small fraction of the image it belongs to. `HOME_GALLERY_MAX_STORED_FILES` counts photographs rather than files on disk, so the limit still means the same number of photographs after this addition. Establish a baseline after importing a representative batch:
+Each photo occupies two files: the normalized WebP image the gallery plays, and a preview derivative of at most 480 pixels on its longest edge that the administration panel lists. Normalized images are often smaller than camera originals, but capacity depends heavily on resolution and content; the derivative adds roughly 20–60 KB per photo, which is a small fraction of the image it belongs to. `HOME_GALLERY_MAX_STORED_FILES` counts photographs and videos rather than files on disk, and includes videos that are waiting for conversion or have failed it.
+
+Videos need far more space than photos. The bitrate is capped at about 6 Mbit/s, so a 10-minute video at that ceiling takes about 450 MB. Every daily backup contains it again: with backups kept for the default 14 days, that one video adds over 6 GB. While a video is being converted, its original and the unfinished result exist side by side; the original is removed afterwards. Lower `HOME_GALLERY_BACKUP_RETENTION_DAYS` if the backup disk is small. Establish a baseline after importing a representative batch:
 
 ```bash
 docker system df -v
@@ -312,7 +358,7 @@ docker volume inspect home-gallery_home-gallery-data
 du -sh "$HOME/home-gallery/infra/backups"
 ```
 
-Reserve enough space for the live volume, at least one full local backup, temporary restore staging, container images, and normal filesystem headroom. A practical minimum is more than twice the measured live data size plus image storage; add alerting before the filesystem reaches 80% utilization. Adjust `HOME_GALLERY_MAX_STORED_FILES` and the upload limit to the host's budget.
+Reserve enough space for the live volume, at least one full local backup, temporary restore staging, container images, and normal filesystem headroom. A practical minimum is more than twice the measured live data size plus image storage; add alerting before the filesystem reaches 80% utilization. Adjust `HOME_GALLERY_MAX_STORED_FILES` and the [upload size limit](#upload-size-limit) to the host's budget.
 
 Routine checks should cover:
 
@@ -329,6 +375,9 @@ Routine checks should cover:
 - **The deploy script rejects `.env`:** run `chmod 600 .env`.
 - **The gallery or admin is unhealthy:** check the server health and the private `home-gallery` network first; both web health endpoints proxy the API. The web containers resolve `server` through Docker's DNS on every request, caching the answer for 10 seconds, so a server that came back on a new address is picked up without restarting them. They also set `ndots:1`, which makes Docker answer an unknown bare `server` itself instead of forwarding it to your LAN's DNS while the server container is absent. A web log may name the old `upstream` address for those few seconds after a move. If it keeps doing so, check the image with `docker exec <web-container> grep -n 'resolver 127.0.0.11' /etc/nginx/conf.d/default.conf`; no match means the image predates that behavior, so upgrade it.
 - **A web container exits at start with `HOME_GALLERY_WEB_BUNDLE must be gallery or admin`:** its Compose service does not say which bundle to serve. Use the repository's `docker-compose.yml`, or add the setting as described in [Upgrading to the two-image release](#upgrading-to-the-two-image-release).
+- **An upload is refused with `413`:** if the answer is JSON with the code `payload_too_large`, the file is above the [upload size limit](#upload-size-limit), and the message names the limit in force. Any other `413` comes from a proxy in front of the server, so raise the request size limit of that proxy; the administration application says which of the two it was. A value saved in the administration application overrides `HOME_GALLERY_MAX_UPLOAD_BYTES`, so changing only the variable has no effect until you restore the server default there.
+- **A video never appears:** read its status in `GET /api/media`, and search the server log for `Could not convert a video`. One that is still `processing` waits for its turn or for a slow host; [VALIDATION.md](VALIDATION.md#video-conversion-time) shows how to measure yours.
+- **A Telegram video stays in the chat as being processed:** if the administration application shows it as converted or failed, the bot restarted during the conversion; see [Videos from Telegram](#videos-from-telegram).
 - **The server cannot write data:** inspect volume ownership and confirm the container still runs as UID/GID `1000`.
 - **The bot exits:** validate the BotFather token and the ingestion credential, then inspect bot logs.
 - **A contributor is stuck waiting:** confirm their request is listed under **Contributors** in the administration application and approve it there; the bot reports every contact it could not register.
