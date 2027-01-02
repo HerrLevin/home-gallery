@@ -171,15 +171,14 @@ describe('playlist and settings contracts', () => {
 
   it('parses a playlist and its timing settings', () => {
     const item = toPlaylistItem(mediaRecord);
-    const { showAuthor, ...settings } = DEFAULT_GALLERY_SETTINGS;
-    const value = { items: [item], settings };
+    const value = { items: [item], settings: DEFAULT_GALLERY_SETTINGS };
 
     expect(playlistResponseSchema.parse(value)).toEqual(value);
     // The schema stays strict, so the server must keep showAuthor out of the playlist.
     expect(() =>
       playlistResponseSchema.parse({
         ...value,
-        settings: { ...settings, showAuthor },
+        settings: { ...DEFAULT_GALLERY_SETTINGS, showAuthor: false },
       }),
     ).toThrow();
 

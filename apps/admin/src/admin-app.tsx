@@ -2014,7 +2014,7 @@ export const AdminApp = ({
                     type="checkbox"
                   />
                   <span>
-                    <strong>Show who sent each photo</strong>
+                    <strong>Show who sent each photo and video</strong>
                     <small>
                       Name the contributor in a corner of the gallery.
                     </small>

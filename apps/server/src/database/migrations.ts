@@ -1,4 +1,5 @@
 import {
+  DEFAULT_ADMIN_SETTINGS,
   DEFAULT_GALLERY_SETTINGS,
   IMAGE_FIT_MODES,
   PLAYBACK_MODES,
@@ -214,7 +215,7 @@ const MIGRATIONS: readonly Migration[] = [
       database.exec(`
         ALTER TABLE gallery_settings
           ADD COLUMN show_author INTEGER NOT NULL
-            DEFAULT ${DEFAULT_GALLERY_SETTINGS.showAuthor ? 1 : 0}
+            DEFAULT ${DEFAULT_ADMIN_SETTINGS.showAuthor ? 1 : 0}
             CHECK (show_author IN (0, 1));
       `);
     },

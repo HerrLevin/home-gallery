@@ -61,8 +61,7 @@ export const DEFAULT_VIDEO_PLAYBACK: VideoPlayback = {
 
 export const playlistResponseSchema = z.object({
   items: z.array(playlistItemSchema),
-  // The gallery infers showAuthor from authorName; omitting it keeps older pages parsing.
-  settings: gallerySettingsSchema.omit({ showAuthor: true }),
+  settings: gallerySettingsSchema,
   /** Present only when the request asked for videos. */
   video: videoPlaybackSchema.optional(),
 });

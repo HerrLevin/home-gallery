@@ -69,9 +69,7 @@ describe('GET /api/playlist', () => {
 
     expect(playlist.items).toEqual([]);
     expect(playlist.settings).not.toHaveProperty('showAuthor');
-    expect({ ...playlist.settings, showAuthor: false }).toEqual(
-      DEFAULT_GALLERY_SETTINGS,
-    );
+    expect(playlist.settings).toEqual(DEFAULT_GALLERY_SETTINGS);
   });
 
   it('exposes only enabled media, in playlist order', async () => {
@@ -208,9 +206,7 @@ describe('GET /api/playlist', () => {
         height: 1080,
       },
     ]);
-    expect({ ...playlist.settings, showAuthor: false }).toEqual(
-      DEFAULT_GALLERY_SETTINGS,
-    );
+    expect(playlist.settings).toEqual(DEFAULT_GALLERY_SETTINGS);
     expect(playlist.video).toEqual({ sound: false, maxDurationMs: 60_000 });
   });
 });

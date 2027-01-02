@@ -82,8 +82,7 @@ describe('gallery settings routes', () => {
       });
       expect(response.json()).toEqual({
         items: [],
-        // toEqual treats the undefined showAuthor as absent.
-        settings: { ...DEFAULT_GALLERY_SETTINGS, showAuthor: undefined },
+        settings: DEFAULT_GALLERY_SETTINGS,
         ...(query ? { video: { sound: true, maxDurationMs: 120000 } } : {}),
       });
     }

@@ -844,6 +844,10 @@ export const Gallery = ({
                 ? 'previous'
                 : 'prepared';
           const layout = layoutFor(slide.item);
+          // The prepared item predates later refreshes; read the name from the current playlist.
+          const author = playlist.items.find(
+            (item) => item.id === slide.item.id,
+          )?.authorName;
           if (slide.item.mimeType === 'video/mp4') {
             return (
               <VideoSlide
@@ -861,6 +865,7 @@ export const Gallery = ({
                 metadata={slide.metadata}
                 finished={slide.videoFinished}
                 isCurrent={slide.isCurrent}
+                author={author}
               />
             );
           }
@@ -870,11 +875,7 @@ export const Gallery = ({
               slide={slide}
               state={state}
               layout={layout}
-              // The prepared item predates later refreshes; read the name from the current playlist.
-              author={
-                playlist.items.find((item) => item.id === slide.item.id)
-                  ?.authorName
-              }
+              author={author}
             />
           );
         })}
