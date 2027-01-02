@@ -64,6 +64,7 @@ try {
       originalFilename: 'benchmark.jpg',
       mediaType: 'image',
       mimeType: 'image/webp',
+      status: 'ready',
       source: 'api',
       width,
       height,
@@ -81,7 +82,7 @@ try {
         const page = await context.newPage();
         const errors = [];
         page.on('pageerror', (error) => errors.push(error.message));
-        await page.route('**/api/playlist', async (route) => {
+        await page.route('**/api/playlist?include=video', async (route) => {
           const response = await route.fetch();
           const playlist = await response.json();
           if (!variants)

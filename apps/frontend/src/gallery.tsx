@@ -6,6 +6,7 @@ import {
   type ReactElement,
 } from 'react';
 
+import { DEFAULT_VIDEO_PLAYBACK } from '@home-gallery/shared-types';
 import type { HomeGalleryClient } from '@home-gallery/api-client';
 import type {
   ImageFit,
@@ -15,6 +16,7 @@ import type {
 } from '@home-gallery/shared-types';
 
 import { selectImageSource, type Viewport } from './image-source.js';
+import { VideoSlide } from './video-slide.js';
 
 export type PlaylistClient = Pick<HomeGalleryClient, 'getPlaylist'>;
 
@@ -278,10 +280,13 @@ interface LoadedSlide {
 
 interface PreparedSlide extends LoadedSlide {
   readonly key: number;
+  readonly metadata: (ready: boolean) => void;
+  readonly videoFinished: (result: 'failed' | 'completed') => void;
+  readonly isCurrent: () => boolean;
   readonly prepare: (images: SlideImages) => () => void;
 }
 
-const Slide = ({
+const PhotoSlide = ({
   slide,
   state,
   layout,
@@ -358,6 +363,13 @@ export const Gallery = ({
   const [preparedSlides, setPreparedSlides] = useState<
     readonly PreparedSlide[]
   >([]);
+  // Reset skipped sources each pass, but keep the displayed slide's result
+  // across failed metadata retries and playlist refreshes.
+  const failedVideos = useRef(new Set<string>());
+  const finishedVideo = useRef<{ key: number; failed: boolean } | undefined>(
+    undefined,
+  );
+  const wakeVideo = useRef<(() => void) | undefined>(undefined);
   const nextSlideKey = useRef(0);
   const preloadTimeouts = useRef(new Map<string, number>());
   const slideTiming = useRef<
@@ -385,7 +397,7 @@ export const Gallery = ({
       requestInFlight = true;
 
       try {
-        const nextPlaylist = await client.getPlaylist();
+        const nextPlaylist = await client.getPlaylist({ includeVideo: true });
 
         if (!disposed) {
           setPlaylist((previous) => ({
@@ -470,6 +482,7 @@ export const Gallery = ({
       displayed.current = undefined;
       slideTiming.current = undefined;
       preloadTimeouts.current.clear();
+      failedVideos.current.clear();
       setCurrentSlide(undefined);
       setPreviousSlide(undefined);
       setPreparedSlides([]);
@@ -485,7 +498,7 @@ export const Gallery = ({
     // Only a new photo or a changed duration starts a new display deadline.
     // Rebuilding candidate requests must not postpone an unchanged slide.
     if (
-      displayed.current !== undefined &&
+      displayed.current?.item.mimeType === 'image/webp' &&
       slideTiming.current?.durationMs !== slideDurationMs
     ) {
       startSlideDuration();
@@ -497,6 +510,9 @@ export const Gallery = ({
       return { item, source: sourcesById.get(id)! };
     });
     const sources = new Set(ordered.map(({ source }) => source));
+    for (const source of failedVideos.current) {
+      if (!sources.has(source)) failedVideos.current.delete(source);
+    }
     for (const source of preloadTimeouts.current.keys()) {
       if (!sources.has(source)) preloadTimeouts.current.delete(source);
     }
@@ -521,6 +537,20 @@ export const Gallery = ({
         };
       });
     const waitForSlideDeadline = async (): Promise<void> => {
+      const current = displayed.current;
+      if (current?.item.mimeType === 'video/mp4') {
+        // A lone video replays on its own. Keep listening for failures on
+        // every replay so the normal retry delay can recover the display.
+        const shouldAdvance = (): boolean =>
+          finishedVideo.current?.key === current.key &&
+          (ordered.length > 1 || finishedVideo.current.failed);
+        while (!disposed && !shouldAdvance()) {
+          await new Promise<void>((resolve) => {
+            wakeVideo.current = resolve;
+          });
+        }
+        return;
+      }
       const remainingMs =
         (slideTiming.current?.deadline ?? 0) - performance.now();
       if (remainingMs > 0) await delay(remainingMs);
@@ -573,6 +603,19 @@ export const Gallery = ({
       const prepared: PreparedSlide = {
         ...slide,
         key: nextSlideKey.current++,
+        metadata: (ready) => finish(ready),
+        isCurrent: () => displayed.current === prepared,
+        videoFinished: (result) => {
+          if (displayed.current !== prepared) return;
+          if (result === 'failed') failedVideos.current.add(prepared.source);
+          else failedVideos.current.clear();
+          finishedVideo.current = {
+            key: prepared.key,
+            failed: result === 'failed',
+          };
+          wakeVideo.current?.();
+          wakeVideo.current = undefined;
+        },
         prepare: (images) => {
           const mounted = new AbortController();
           const abort = (): void => mounted.abort();
@@ -607,7 +650,11 @@ export const Gallery = ({
       return result;
     };
     const prepare = (candidates: readonly LoadedSlide[]): void => {
-      const upcoming = candidates.slice(0, PRELOAD_AHEAD);
+      const upcoming = candidates
+        .slice(0, PRELOAD_AHEAD)
+        .filter(
+          ({ item }, index) => index === 0 || item.mimeType !== 'video/mp4',
+        );
       for (const [slide, pending] of requests) {
         if (!upcoming.includes(slide)) {
           pending.cancel();
@@ -641,16 +688,27 @@ export const Gallery = ({
           ];
     };
 
+    // Metadata alone is not progress. Skip blocked clips until a slide plays
+    // successfully or the retry delay expires, even across a playlist refresh.
+    const untried = (slides: LoadedSlide[]): LoadedSlide[] =>
+      slides.filter(({ source }) => !failedVideos.current.has(source));
+
     const run = async (): Promise<void> => {
       let candidates = candidatesAfterCurrent();
-      // A retained photo waits only for the remainder of its display time.
-      // A removed/replaced photo stays visible only until a replacement is ready.
-      if (candidates.length < ordered.length) {
-        prepare(candidates);
-        if (candidates.length === 0) return;
-        await waitForSlideDeadline();
-      }
+      // Removed slides give way as soon as a replacement is ready.
+      let waitForCurrent = candidates.length < ordered.length;
       while (!disposed) {
+        if (waitForCurrent) {
+          prepare(untried(candidates));
+          if (
+            candidates.length === 0 &&
+            displayed.current?.item.mimeType !== 'video/mp4'
+          )
+            return;
+          await waitForSlideDeadline();
+          if (disposed) return;
+        }
+        candidates = untried(candidates);
         let advanced = false;
         for (
           let index = 0;
@@ -666,7 +724,10 @@ export const Gallery = ({
           setPreviousSlide(displayed.current);
           const prepared = requests.get(candidate)!.slide;
           displayed.current = prepared;
-          startSlideDuration();
+          if (candidate.item.mimeType !== 'video/mp4') {
+            failedVideos.current.clear();
+            startSlideDuration();
+          }
           setCurrentSlide(prepared);
           playback.current = {
             ...playback.current,
@@ -676,19 +737,27 @@ export const Gallery = ({
           break;
         }
         if (disposed) return;
-        if (advanced) {
-          candidates = candidatesAfterCurrent();
-          prepare(candidates);
-          if (candidates.length === 0) return;
-          await waitForSlideDeadline();
-        } else {
+        waitForCurrent = advanced;
+        candidates = candidatesAfterCurrent();
+        if (!advanced) {
           // Even synchronous failures get a full pause before another pass.
           // At most PRELOAD_AHEAD requests can be alive at any time.
           for (const pending of requests.values()) pending.cancel();
           requests.clear();
           setPreparedSlides([]);
           await delay(RETRY_DELAY_MS);
-          candidates = candidatesAfterCurrent();
+          if (disposed) return;
+          // A failed current clip also gets another chance on the next pass.
+          if (
+            finishedVideo.current?.failed &&
+            finishedVideo.current.key === displayed.current?.key
+          ) {
+            const current = ordered.find(
+              (slide) => slide.source === displayed.current?.source,
+            );
+            if (current) candidates.push(current);
+          }
+          failedVideos.current.clear();
         }
       }
     };
@@ -696,6 +765,8 @@ export const Gallery = ({
 
     return () => {
       disposed = true;
+      wakeVideo.current?.();
+      wakeVideo.current = undefined;
       cancelDelay?.();
       for (const pending of requests.values()) pending.cancel();
       requests.clear();
@@ -743,6 +814,7 @@ export const Gallery = ({
     );
   }
 
+  const video = playlist.video ?? DEFAULT_VIDEO_PLAYBACK;
   const galleryStyle = {
     '--fade-duration': `${playlist.settings.fadeDurationMs}ms`,
   } as CSSProperties;
@@ -764,25 +836,48 @@ export const Gallery = ({
         // Moving a retained container during promotion can cancel its CSS fade.
         // State classes and z-index control visibility; mounting order stays fixed.
         .sort((left, right) => left.key - right.key)
-        .map((slide) => (
-          <Slide
-            key={slide.key}
-            slide={slide}
-            state={
-              slide === currentSlide
-                ? 'current'
-                : slide === previousSlide
-                  ? 'previous'
-                  : 'prepared'
-            }
-            layout={layoutFor(slide.item)}
-            // The prepared item predates later refreshes; read the name from the current playlist.
-            author={
-              playlist.items.find((item) => item.id === slide.item.id)
-                ?.authorName
-            }
-          />
-        ))}
+        .map((slide) => {
+          const state =
+            slide === currentSlide
+              ? 'current'
+              : slide === previousSlide
+                ? 'previous'
+                : 'prepared';
+          const layout = layoutFor(slide.item);
+          if (slide.item.mimeType === 'video/mp4') {
+            return (
+              <VideoSlide
+                key={slide.key}
+                state={state}
+                layout={layout}
+                source={slide.source}
+                poster={
+                  slide.item.posterUrl &&
+                  resolveContentUrl(slide.item.posterUrl, apiBaseUrl)
+                }
+                durationMs={slide.item.durationMs}
+                sound={video.sound}
+                maxDurationMs={video.maxDurationMs}
+                metadata={slide.metadata}
+                finished={slide.videoFinished}
+                isCurrent={slide.isCurrent}
+              />
+            );
+          }
+          return (
+            <PhotoSlide
+              key={slide.key}
+              slide={slide}
+              state={state}
+              layout={layout}
+              // The prepared item predates later refreshes; read the name from the current playlist.
+              author={
+                playlist.items.find((item) => item.id === slide.item.id)
+                  ?.authorName
+              }
+            />
+          );
+        })}
       {connectionFailed ? (
         <p aria-live="polite" className="gallery__status" role="status">
           Connection lost. Continuing with the last playlist.

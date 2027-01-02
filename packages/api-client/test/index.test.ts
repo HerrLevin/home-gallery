@@ -18,6 +18,7 @@ const mediaRecord = {
   originalFilename: 'summer.jpg',
   mediaType: 'image',
   mimeType: 'image/webp',
+  status: 'ready',
   uploadedAt: '2026-07-31T10:15:30.000Z',
   source: 'telegram',
   sourceId: '123456',
@@ -86,6 +87,71 @@ describe('createHomeGalleryClient', () => {
     await client.getPlaylist();
 
     expect(authorization).toBeNull();
+  });
+
+  it('asks for videos in the playlist only when told to', async () => {
+    const urls: string[] = [];
+    const playlist = {
+      items: [
+        {
+          id: mediaId,
+          contentUrl: `/media/${mediaId}`,
+          posterUrl: `/media/${mediaId}/poster`,
+          mimeType: 'video/mp4',
+          width: 1080,
+          height: 1920,
+          durationMs: 14_200,
+        },
+      ],
+      settings: {
+        slideDurationMs: 8_000,
+        fadeDurationMs: 1_000,
+        playbackMode: 'sequential',
+        imageFit: 'blur',
+      },
+      video: { sound: false, maxDurationMs: 60_000 },
+    };
+    const client = createHomeGalleryClient({
+      baseUrl: 'https://gallery.example.test',
+      fetch: async (input) => {
+        urls.push(String(input));
+        return jsonResponse(playlist);
+      },
+    });
+
+    await client.getPlaylist();
+    await client.getPlaylist({ includeVideo: false });
+    await expect(client.getPlaylist({ includeVideo: true })).resolves.toEqual(
+      playlist,
+    );
+
+    expect(urls).toEqual([
+      'https://gallery.example.test/api/playlist',
+      'https://gallery.example.test/api/playlist',
+      'https://gallery.example.test/api/playlist?include=video',
+    ]);
+  });
+
+  it('reads the status of an upload with the ingestion token', async () => {
+    const status = { id: mediaId, status: 'failed', failureCode: 'timeout' };
+    let request: { url: string; authorization: string | null } | undefined;
+    const client = createHomeGalleryClient({
+      baseUrl: 'https://gallery.example.test',
+      token: 'secret-token',
+      fetch: async (input, init) => {
+        request = {
+          url: String(input),
+          authorization: new Headers(init?.headers).get('authorization'),
+        };
+        return jsonResponse(status);
+      },
+    });
+
+    await expect(client.getMediaStatus(mediaId)).resolves.toEqual(status);
+    expect(request).toEqual({
+      url: `https://gallery.example.test/api/media/${mediaId}/status`,
+      authorization: 'Bearer secret-token',
+    });
   });
 
   it('bootstraps a browser session by posting the password in the body', async () => {
@@ -201,6 +267,11 @@ describe('createHomeGalleryClient', () => {
       playbackMode: 'sequential',
       imageFit: 'blur',
       showAuthor: false,
+      videoSound: false,
+      maxVideoDurationMs: 60000,
+      maxUploadBytes: null,
+      // Less than an administrator can set, which the environment may be.
+      effectiveMaxUploadBytes: 1_024,
     } as const;
     const client = createHomeGalleryClient({
       baseUrl: 'https://gallery.example.test',
@@ -209,7 +280,9 @@ describe('createHomeGalleryClient', () => {
     });
 
     await client.getAdminSession();
-    await client.updateSettings({ slideDurationMs: 9_000 });
+    expect(await client.updateSettings({ slideDurationMs: 9_000 })).toEqual(
+      settings,
+    );
 
     expect(requests[0]).toMatchObject({
       method: 'GET',
