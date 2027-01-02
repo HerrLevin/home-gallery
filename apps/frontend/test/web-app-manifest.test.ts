@@ -12,7 +12,11 @@ const head = new DOMParser().parseFromString(
 ).head;
 const manifest = JSON.parse(
   readFileSync(`${frontendRoot}/public/manifest.webmanifest`, 'utf8'),
-) as { display: string; start_url: string; icons: { src: string }[] };
+) as {
+  display: string;
+  start_url: string;
+  icons: { src: string; sizes: string; purpose?: string }[];
+};
 
 const meta = (name: string): string | null | undefined =>
   head.querySelector(`meta[name="${name}"]`)?.getAttribute('content');
@@ -39,7 +43,13 @@ describe('installable gallery', () => {
   it('opens full screen at the gallery root with icons that exist', () => {
     expect(manifest.display).toBe('fullscreen');
     expect(manifest.start_url).toBe('/');
-    expect(manifest.icons.length).toBeGreaterThan(0);
+    // Chrome's install criteria; a maskable icon avoids a white Android frame.
+    expect(manifest.icons.map(({ sizes }) => sizes)).toEqual(
+      expect.arrayContaining(['192x192', '512x512']),
+    );
+    expect(manifest.icons.some(({ purpose }) => purpose === 'maskable')).toBe(
+      true,
+    );
     for (const icon of manifest.icons) {
       expect(existsSync(`${frontendRoot}/public${icon.src}`)).toBe(true);
     }
